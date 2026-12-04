@@ -1,0 +1,7 @@
+requests
+pandas
+duckdb
+openpyxl
+xlrd
+streamlit
+pip-system-certs
