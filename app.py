@@ -49,7 +49,7 @@ with aba1:
                 st.info(f"Cancelada em {info.dt_cancelamento}: {info.motivo_cancelamento}")
             hist = con.execute("""
                 SELECT sequencia AS "#", proprietarios, documentos, uf, primeiro_mes AS desde,
-                       ultimo_mes AS "até", meses_observados AS meses, quando_mudou,
+                       ultimo_mes AS "até", meses_observados AS meses, quando_mudou, provavel_ruido,
                        data_venda_informada, preco_venda_informado, moeda_venda, operador, marcas
                 FROM historico WHERE aeronave_id = ? ORDER BY sequencia""", [aid]).df()
             st.dataframe(hist, hide_index=True, width="stretch")

@@ -26,7 +26,7 @@ import pandas as pd
 
 from config import BANCO, MANIFESTO, MES_INICIAL, PASTA_BRUTOS, PASTA_PROCESSADOS
 
-VERSAO_PARSER = 3  # mude este número para forçar o reprocessamento de tudo
+VERSAO_PARSER = 5  # mude este número para forçar o reprocessamento de tudo
 csv.field_size_limit(10_000_000)
 
 VAZIOS = {"", "NULL", "NONE", "NAN", "INDISPONIVEL", "INDISPONÍVEL", "-"}
@@ -243,7 +243,7 @@ def processar_mes(mes, caminho):
         fabricante = limpar(reg.get("NMFABRICANTE"))
         serie_norm = normalizar_serie(reg.get("NRSERIE"))
         fab_chave = normalizar_nome(fabricante).split(" ")[0] if fabricante else ""
-        aeronave_id = f"{fab_chave}|{serie_norm}" if serie_norm else f"MARCA|{marca}"
+        aeronave_id = f"{fab_chave}|{serie_norm}" if (fab_chave and serie_norm) else f"MARCA|{marca}"
 
         donos = extrair_pessoas(reg, "PROPRIETARIO")
         operadores = extrair_pessoas(reg, "OPERADOR")
@@ -306,6 +306,17 @@ CREATE OR REPLACE TABLE aeronaves_mes AS
 CREATE OR REPLACE TABLE proprietarios_mes AS
     SELECT * FROM read_parquet('{proc}/*_proprietarios.parquet', union_by_name = true);
 
+-- Um mesmo aeronave_id com duas linhas no mesmo mes significa que a chave
+-- fabricante+serie juntou aeronaves diferentes (ex.: 'JOSE' como fabricante de
+-- varios experimentais serie 001). Nesses casos, volta a identificar pela matricula.
+CREATE OR REPLACE TABLE ids_ambiguos AS
+    SELECT DISTINCT aeronave_id FROM (
+        SELECT aeronave_id, mes FROM aeronaves_mes GROUP BY 1, 2 HAVING count(*) > 1);
+UPDATE aeronaves_mes SET aeronave_id = 'MARCA|' || marca
+    WHERE aeronave_id IN (SELECT aeronave_id FROM ids_ambiguos);
+UPDATE proprietarios_mes SET aeronave_id = 'MARCA|' || marca
+    WHERE aeronave_id IN (SELECT aeronave_id FROM ids_ambiguos);
+
 -- calendário completo, para enxergar os meses que a ANAC não publicou
 CREATE OR REPLACE TABLE meses AS
 WITH cal AS (SELECT mes FROM calendario)
@@ -327,6 +338,7 @@ CREATE OR REPLACE TABLE historico AS
 WITH base AS (
     SELECT a.* FROM aeronaves_mes a JOIN meses m USING (mes)
     WHERE m.usar_no_historico AND a.chave_proprietarios <> ''
+    QUALIFY row_number() OVER (PARTITION BY a.aeronave_id, a.mes ORDER BY a.marca) = 1
 ),
 marcado AS (
     SELECT *, CASE WHEN chave_proprietarios IS DISTINCT FROM
@@ -368,6 +380,17 @@ SELECT p.*,
        (ultimo_mes = (SELECT max(mes) FROM meses WHERE usar_no_historico)) AS dono_atual
 FROM periodos p
 ORDER BY aeronave_id, sequencia;
+
+-- marca periodos de 1 mes que voltam ao dono anterior: quase sempre e falha
+-- pontual no arquivo da ANAC daquele mes, nao uma transferencia real
+CREATE OR REPLACE TABLE historico_tmp AS
+SELECT *, (meses_observados = 1
+           AND lag(proprietarios) OVER w IS NOT DISTINCT FROM lead(proprietarios) OVER w
+           AND lag(proprietarios) OVER w IS NOT NULL) AS provavel_ruido
+FROM historico
+WINDOW w AS (PARTITION BY aeronave_id ORDER BY sequencia);
+DROP TABLE historico;
+ALTER TABLE historico_tmp RENAME TO historico;
 
 -- RESUMO DE CADA AERONAVE (dados do último mês em que apareceu)
 CREATE OR REPLACE TABLE aeronaves AS
@@ -451,7 +474,8 @@ def main():
         SELECT (SELECT count(*) FROM meses WHERE usar_no_historico),
                (SELECT string_agg(mes, ', ') FROM meses WHERE NOT usar_no_historico),
                (SELECT count(*) FROM aeronaves),
-               (SELECT count(*) FROM historico WHERE sequencia > 1)
+               (SELECT count(*) FROM historico WHERE sequencia > 1 AND NOT provavel_ruido),
+               (SELECT count(*) FROM historico WHERE provavel_ruido)
     """).fetchone()
     con.close()
     try:
@@ -465,6 +489,7 @@ def main():
     print(f"  meses faltando/ignorados:  {resumo[1] or 'nenhum'}")
     print(f"  aeronaves distintas:       {resumo[2]:,}".replace(",", "."))
     print(f"  trocas de proprietário:    {resumo[3]:,}".replace(",", "."))
+    print(f"  marcados como ruído:       {resumo[4]:,}".replace(",", "."))
     if erros:
         print("\nATENÇÃO — meses com erro (não entraram no banco):")
         for mes, msg in erros:
